@@ -5,19 +5,35 @@ import {
   getPublicInformation,
 } from './services/publicApi.js';
 import {
+  cancelClientApartado,
+  cancelClientOrder,
   cancelClientRecord,
+  cancelClientReservation,
+  confirmClientApartado,
+  createClientApartado,
+  createClientOrder,
+  createClientReservation,
   createClientRecord,
+  getClientApartados,
+  getClientOrders,
+  getClientPayments,
   getClientProfile,
   getClientRecord,
   getClientRecords,
+  getClientReservations,
+  getReservationAvailability,
   loginClient,
   logoutClient,
   registerClient,
+  payClientApartado,
+  payClientOrder,
+  payClientReservation,
   updateClientProfile,
 } from './services/clientApi.js';
 import {
   clearClientSession,
   getClientSession,
+  hasExpiredClientToken,
   saveClientSession,
 } from './services/clientSession.js';
 import {
@@ -27,6 +43,24 @@ import {
 
 const categoryArt = ['◈', '⌂', '✳', '◎', '◇', '↗'];
 const ORIENTATION_TIMES = ['09:00', '10:00', '11:00', '13:00', '14:00', '15:00'];
+const ORDER_UNIT_PRICE = 100;
+const PAYMENT_METHOD_LABELS = {
+  tarjeta_simulada: 'Tarjeta (simulada)',
+  transferencia_simulada: 'Transferencia (simulada)',
+  paypal_simulado: 'PayPal (sandbox simulado)',
+  tarjeta_fondos_insuficientes: 'Tarjeta (fondos insuficientes)',
+  tarjeta_simulada_rechazada: 'Tarjeta (rechazo simulado)',
+  pasarela_error_comunicacion: 'Error de comunicación con pasarela',
+};
+
+const PAYMENT_METHOD_OPTIONS = [
+  { value: 'tarjeta_simulada', label: 'Tarjeta (simulada · aprueba)' },
+  { value: 'transferencia_simulada', label: 'Transferencia (simulada · aprueba)' },
+  { value: 'paypal_simulado', label: 'PayPal sandbox (simulado · aprueba)' },
+  { value: 'tarjeta_fondos_insuficientes', label: 'Tarjeta (simula fondos insuficientes)' },
+  { value: 'tarjeta_simulada_rechazada', label: 'Tarjeta (simula rechazo general)' },
+  { value: 'pasarela_error_comunicacion', label: 'Pasarela (simula error de comunicación)' },
+];
 
 function Header({ session, onLogout, selections }) {
   const cartTotal = selections.cart.reduce((total, item) => total + item.quantity, 0);
@@ -290,16 +324,45 @@ function ClientAuthView({ mode, onAuthenticate, notice }) {
   );
 }
 
-function ClientAccount({ session, path, categories, selections, onLogout, navigate }) {
+function ClientAccount({
+  session,
+  path,
+  categories,
+  selections,
+  onLogout,
+  navigate,
+  onRemoveTemporaryReservation,
+  onSetCartQuantity,
+  onRemoveFromCart,
+  onClearCart,
+}) {
   const [profile, setProfile] = useState(null);
   const [records, setRecords] = useState([]);
+  const [orders, setOrders] = useState([]);
+  const [apartados, setApartados] = useState([]);
+  const [reservations, setReservations] = useState([]);
+  const [payments, setPayments] = useState([]);
   const [record, setRecord] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
   const [creatingRecord, setCreatingRecord] = useState(false);
+  const [creatingOrder, setCreatingOrder] = useState(false);
+  const [creatingApartado, setCreatingApartado] = useState(false);
+  const [creatingReservation, setCreatingReservation] = useState(false);
+  const [payingOrderId, setPayingOrderId] = useState(null);
+  const [payingApartadoId, setPayingApartadoId] = useState(null);
+  const [payingReservationId, setPayingReservationId] = useState(null);
+  const [paymentMethod, setPaymentMethod] = useState('tarjeta_simulada');
+  const [orderNotes, setOrderNotes] = useState('');
+  const [takenTimes, setTakenTimes] = useState([]);
+  const [loadingAvailability, setLoadingAvailability] = useState(false);
   const isRecordDetail = /^\/mis-registros\/\d+\/?$/.test(path);
+  const isOrdersPath = /^\/mis-pedidos\/?$/.test(path);
+  const isApartadosPath = /^\/mis-apartados\/?$/.test(path);
+  const isReservationPath = /^\/mis-reservaciones\/?$/.test(path);
+  const isPaymentHistoryPath = /^\/mis-pagos\/?$/.test(path);
   const recordId = isRecordDetail ? path.match(/\d+/)?.[0] : null;
   const [recordForm, setRecordForm] = useState({
     titulo: '',
@@ -307,6 +370,24 @@ function ClientAccount({ session, path, categories, selections, onLogout, naviga
     ubicacion: '',
     categoria_id: '',
   });
+  const [apartadoForm, setApartadoForm] = useState({
+    categoria_id: '',
+    cantidad: 1,
+    fecha_limite: '',
+    observaciones: '',
+    confirmar: false,
+  });
+  const [reservationForm, setReservationForm] = useState({
+    categoria_id: '',
+    fecha: '',
+    hora: '',
+    observaciones: '',
+  });
+  const [temporaryReservationId, setTemporaryReservationId] = useState(null);
+  const minimumReservationDate = new Date();
+  minimumReservationDate.setDate(minimumReservationDate.getDate() + 1);
+  const minimumDateString = getLocalDateString(minimumReservationDate);
+  const categoryById = new Map(categories.map((category) => [category.id, category]));
 
   useEffect(() => {
     let active = true;
@@ -318,19 +399,97 @@ function ClientAccount({ session, path, categories, selections, onLogout, naviga
         .then((result) => { if (active) setRecord(result); })
         .catch((requestError) => { if (active) setError(getErrorMessage(requestError)); })
         .finally(() => { if (active) setLoading(false); });
+    } else if (isOrdersPath) {
+      Promise.all([getClientProfile(), getClientOrders(session.user.id), getClientPayments(session.user.id)])
+        .then(([clientProfile, clientOrders, clientPayments]) => {
+          if (!active) return;
+          setProfile(clientProfile);
+          setOrders(Array.isArray(clientOrders) ? clientOrders : []);
+          setPayments(Array.isArray(clientPayments) ? clientPayments : []);
+        })
+        .catch((requestError) => { if (active) setError(getErrorMessage(requestError)); })
+        .finally(() => { if (active) setLoading(false); });
+    } else if (isApartadosPath) {
+      Promise.all([getClientProfile(), getClientApartados(), getClientPayments(session.user.id)])
+        .then(([clientProfile, clientApartados, clientPayments]) => {
+          if (!active) return;
+          setProfile(clientProfile);
+          setApartados(Array.isArray(clientApartados) ? clientApartados : []);
+          setPayments(Array.isArray(clientPayments) ? clientPayments : []);
+        })
+        .catch((requestError) => { if (active) setError(getErrorMessage(requestError)); })
+        .finally(() => { if (active) setLoading(false); });
+    } else if (isReservationPath) {
+      Promise.all([getClientProfile(), getClientReservations(), getClientPayments(session.user.id)])
+        .then(([clientProfile, clientReservations, clientPayments]) => {
+          if (!active) return;
+          setProfile(clientProfile);
+          setReservations(Array.isArray(clientReservations) ? clientReservations : []);
+          setPayments(Array.isArray(clientPayments) ? clientPayments : []);
+        })
+        .catch((requestError) => { if (active) setError(getErrorMessage(requestError)); })
+        .finally(() => { if (active) setLoading(false); });
+    } else if (isPaymentHistoryPath) {
+      Promise.all([getClientProfile(), getClientPayments(session.user.id)])
+        .then(([clientProfile, clientPayments]) => {
+          if (!active) return;
+          setProfile(clientProfile);
+          setPayments(Array.isArray(clientPayments) ? clientPayments : []);
+        })
+        .catch((requestError) => { if (active) setError(getErrorMessage(requestError)); })
+        .finally(() => { if (active) setLoading(false); });
     } else {
-      Promise.all([getClientProfile(), getClientRecords()])
-        .then(([clientProfile, response]) => {
+      Promise.all([
+        getClientProfile(),
+        getClientRecords(),
+        getClientOrders(session.user.id),
+        getClientApartados(),
+        getClientReservations(),
+        getClientPayments(session.user.id),
+      ])
+        .then(([clientProfile, response, clientOrders, clientApartados, clientReservations, clientPayments]) => {
           if (!active) return;
           setProfile(clientProfile);
           setRecords(Array.isArray(response.data) ? response.data : []);
+          setOrders(Array.isArray(clientOrders) ? clientOrders : []);
+          setApartados(Array.isArray(clientApartados) ? clientApartados : []);
+          setReservations(Array.isArray(clientReservations) ? clientReservations : []);
+          setPayments(Array.isArray(clientPayments) ? clientPayments : []);
         })
         .catch((requestError) => { if (active) setError(getErrorMessage(requestError)); })
         .finally(() => { if (active) setLoading(false); });
     }
 
     return () => { active = false; };
-  }, [isRecordDetail, recordId]);
+  }, [isRecordDetail, isOrdersPath, isApartadosPath, isReservationPath, isPaymentHistoryPath, recordId, session.user.id]);
+
+  useEffect(() => {
+    if (
+      !isReservationPath
+      || !reservationForm.categoria_id
+      || !reservationForm.fecha
+      || reservationForm.fecha < minimumDateString
+    ) {
+      setTakenTimes([]);
+      return;
+    }
+
+    let active = true;
+    setLoadingAvailability(true);
+    getReservationAvailability(Number(reservationForm.categoria_id), reservationForm.fecha)
+      .then((data) => {
+        if (!active) return;
+        setTakenTimes(Array.isArray(data?.horarios_ocupados) ? data.horarios_ocupados : []);
+      })
+      .catch(() => {
+        if (active) setTakenTimes([]);
+      })
+      .finally(() => {
+        if (active) setLoadingAvailability(false);
+      });
+
+    return () => { active = false; };
+  }, [isReservationPath, reservationForm.categoria_id, reservationForm.fecha, minimumDateString]);
 
   async function saveProfile(event) {
     event.preventDefault();
@@ -357,6 +516,20 @@ function ClientAccount({ session, path, categories, selections, onLogout, naviga
     event.preventDefault();
     setError('');
     setNotice('');
+
+    if (recordForm.titulo.trim().length < 5) {
+      setError('El título debe tener al menos 5 caracteres.');
+      return;
+    }
+    if (recordForm.descripcion.trim().length < 10) {
+      setError('La descripción debe tener al menos 10 caracteres.');
+      return;
+    }
+    if (!recordForm.ubicacion.trim() || !recordForm.categoria_id) {
+      setError('Completa la ubicación y el área de atención.');
+      return;
+    }
+
     setCreatingRecord(true);
 
     try {
@@ -372,6 +545,125 @@ function ClientAccount({ session, path, categories, selections, onLogout, naviga
       setError(getErrorMessage(requestError));
     } finally {
       setCreatingRecord(false);
+    }
+  }
+
+  async function submitOrderFromCart(event) {
+    event.preventDefault();
+    setError('');
+    setNotice('');
+
+    if (selections.cart.length === 0) {
+      setError('Tu selección está vacía. Agrega al menos un área desde el catálogo antes de confirmar.');
+      return;
+    }
+
+    const invalidItem = selections.cart.find((item) => (
+      !categoryById.has(item.categoryId) || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 5
+    ));
+    if (invalidItem) {
+      setError('Uno de los elementos de tu selección ya no está disponible o tiene una cantidad inválida.');
+      return;
+    }
+
+    setCreatingOrder(true);
+    try {
+      const created = await createClientOrder({
+        items: selections.cart.map((item) => ({
+          categoria_id: item.categoryId,
+          cantidad: item.quantity,
+        })),
+        observaciones: orderNotes.trim() || null,
+      });
+      setOrders((current) => [created, ...current]);
+      setOrderNotes('');
+      onClearCart();
+      setNotice(`Pedido ${created.folio} generado correctamente (previo al pago).`);
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setCreatingOrder(false);
+    }
+  }
+
+  async function cancelOrder(id) {
+    if (!window.confirm('¿Quieres cancelar este pedido pendiente?')) return;
+
+    setError('');
+    setNotice('');
+    try {
+      const cancelled = await cancelClientOrder(id);
+      setOrders((current) => current.map((item) => (item.id === cancelled.id ? cancelled : item)));
+      setNotice(`El pedido ${cancelled.folio} se canceló correctamente.`);
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    }
+  }
+
+  async function submitApartado(event) {
+    event.preventDefault();
+    setError('');
+    setNotice('');
+
+    const categoryId = Number(apartadoForm.categoria_id);
+    const quantity = Number(apartadoForm.cantidad);
+    if (!categoryById.has(categoryId)) {
+      setError('Selecciona un área válida del catálogo.');
+      return;
+    }
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 5) {
+      setError('La cantidad debe estar entre 1 y 5.');
+      return;
+    }
+    if (!apartadoForm.fecha_limite || apartadoForm.fecha_limite < minimumDateString) {
+      setError('La fecha límite debe ser posterior al día de hoy.');
+      return;
+    }
+
+    setCreatingApartado(true);
+    try {
+      const created = await createClientApartado({
+        categoria_id: categoryId,
+        cantidad: quantity,
+        fecha_limite: apartadoForm.fecha_limite,
+        observaciones: apartadoForm.observaciones.trim() || null,
+        confirmar: Boolean(apartadoForm.confirmar),
+      });
+      setApartados((current) => [created, ...current]);
+      setApartadoForm({ categoria_id: '', cantidad: 1, fecha_limite: '', observaciones: '', confirmar: false });
+      setNotice(created.estado === 'Confirmado'
+        ? 'El apartado quedó confirmado correctamente.'
+        : 'El apartado quedó registrado como pendiente.');
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setCreatingApartado(false);
+    }
+  }
+
+  async function confirmApartado(id) {
+    setError('');
+    setNotice('');
+    try {
+      const confirmed = await confirmClientApartado(id);
+      setApartados((current) => current.map((item) => (item.id === confirmed.id ? confirmed : item)));
+      setNotice('El apartado se confirmó correctamente.');
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    }
+  }
+
+  async function cancelApartado(id) {
+    if (!window.confirm('¿Quieres cancelar este apartado?')) return;
+
+    setError('');
+    setNotice('');
+    try {
+      const cancelled = await cancelClientApartado(id);
+      setApartados((current) => current.map((item) => (item.id === cancelled.id ? cancelled : item)));
+      setNotice('El apartado se canceló correctamente.');
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
     }
   }
 
@@ -391,6 +683,189 @@ function ClientAccount({ session, path, categories, selections, onLogout, naviga
     }
   }
 
+  function useTemporaryReservation(item) {
+    setReservationForm({
+      categoria_id: String(item.categoryId),
+      fecha: item.date,
+      hora: item.time,
+      observaciones: '',
+    });
+    setTemporaryReservationId(item.id);
+    setNotice('Revisa el área, fecha y horario antes de enviar la solicitud.');
+  }
+
+  async function submitReservation(event) {
+    event.preventDefault();
+    setError('');
+    setNotice('');
+
+    if (!categoryById.has(Number(reservationForm.categoria_id))) {
+      setError('Selecciona un área de atención válida.');
+      return;
+    }
+    if (!reservationForm.fecha || reservationForm.fecha < minimumDateString) {
+      setError('La fecha debe ser posterior al día de hoy.');
+      return;
+    }
+    if (!ORIENTATION_TIMES.includes(reservationForm.hora)) {
+      setError('Selecciona un horario válido.');
+      return;
+    }
+    if (takenTimes.includes(reservationForm.hora)) {
+      setError('Ese horario ya está ocupado para la fecha y área seleccionadas. Elige otro.');
+      return;
+    }
+
+    setCreatingReservation(true);
+
+    try {
+      const created = await createClientReservation({
+        ...reservationForm,
+        categoria_id: Number(reservationForm.categoria_id),
+      });
+      setReservations((current) => [created, ...current]);
+      setTakenTimes((current) => [...current, created.hora?.slice(0, 5)].filter(Boolean));
+      setReservationForm({ categoria_id: '', fecha: '', hora: '', observaciones: '' });
+      if (temporaryReservationId !== null) {
+        onRemoveTemporaryReservation(temporaryReservationId);
+      }
+      setTemporaryReservationId(null);
+      setNotice('La solicitud quedó registrada y está pendiente de confirmación.');
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setCreatingReservation(false);
+    }
+  }
+
+  async function cancelReservation(id) {
+    if (!window.confirm('¿Quieres cancelar esta solicitud de reservación?')) return;
+
+    setError('');
+    setNotice('');
+    try {
+      const cancelled = await cancelClientReservation(id);
+      setReservations((current) => current.map((item) => (
+        item.id === cancelled.id ? cancelled : item
+      )));
+      setNotice('La solicitud se canceló correctamente.');
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    }
+  }
+
+  async function submitOrderPayment(order) {
+    setError('');
+    setNotice('');
+
+    if (!session?.token || hasExpiredClientToken()) {
+      setError('Tu sesión venció. Inicia sesión nuevamente antes de pagar.');
+      return;
+    }
+    if (!order || order.usuario_id !== session.user.id) {
+      setError('No tienes permiso para pagar este pedido.');
+      return;
+    }
+    if (order.estado === 'Cancelado') {
+      setError('No se puede pagar un pedido cancelado.');
+      return;
+    }
+    if (order.estado === 'Pagado' || order.estado_pago === 'Aprobado') {
+      setError('Este pedido ya fue pagado.');
+      return;
+    }
+    if (Number(order.total) <= 0) {
+      setError('El monto del pedido no es válido.');
+      return;
+    }
+
+    setPayingOrderId(order.id);
+    try {
+      const idempotencyKey = `ord-${order.id}-${Date.now()}`;
+      const payment = await payClientOrder(order.id, paymentMethod, idempotencyKey);
+      setPayments((current) => [payment, ...current]);
+      if (payment.pedido) {
+        setOrders((current) => current.map((item) => (
+          item.id === order.id ? payment.pedido : item
+        )));
+      }
+      if (payment.estado === 'Aprobado') {
+        setNotice(`Pago aprobado (${payment.numero_transaccion}). El pedido ${order.folio} quedó PAGADO.`);
+      } else {
+        setError(payment.respuesta_pasarela?.message || 'La pasarela rechazó el pago.');
+      }
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setPayingOrderId(null);
+    }
+  }
+
+  async function submitApartadoPayment(apartado) {
+    setError('');
+    setNotice('');
+
+    if (!session?.token || hasExpiredClientToken()) {
+      setError('Tu sesión venció. Inicia sesión nuevamente antes de pagar.');
+      return;
+    }
+    if (apartado.estado === 'Cancelado' || apartado.estado === 'Expirado') {
+      setError(`No se puede pagar un apartado en estado ${apartado.estado}.`);
+      return;
+    }
+    if (apartado.estado_pago === 'Aprobado') {
+      setError('Este apartado ya fue pagado.');
+      return;
+    }
+
+    setPayingApartadoId(apartado.id);
+    try {
+      const idempotencyKey = `apa-${apartado.id}-${Date.now()}`;
+      const payment = await payClientApartado(apartado.id, paymentMethod, idempotencyKey);
+      setPayments((current) => [payment, ...current]);
+      if (payment.apartado) {
+        setApartados((current) => current.map((item) => (
+          item.id === apartado.id ? payment.apartado : item
+        )));
+      }
+      if (payment.estado === 'Aprobado') {
+        setNotice(`Pago aprobado (${payment.numero_transaccion}). Apartado #${apartado.id} confirmado.`);
+      } else {
+        setError(payment.respuesta_pasarela?.message || 'La pasarela rechazó el pago.');
+      }
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setPayingApartadoId(null);
+    }
+  }
+
+  async function submitPayment(reservationId) {
+    setError('');
+    setNotice('');
+    setPayingReservationId(reservationId);
+
+    try {
+      const idempotencyKey = `res-${reservationId}-${Date.now()}`;
+      const payment = await payClientReservation(reservationId, paymentMethod, idempotencyKey);
+      setPayments((current) => [payment, ...current]);
+      if (payment.estado === 'Aprobado') {
+        setNotice(`Pago simulado aprobado (${payment.numero_transaccion}). No se realizó ningún cobro real.`);
+      } else {
+        setError(payment.respuesta_pasarela?.message || 'El simulador rechazó la transacción. No se realizó ningún cobro real.');
+      }
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setPayingReservationId(null);
+    }
+  }
+
+  function getReservationPayment(reservationId) {
+    return payments.find((payment) => payment.reservacion_id === reservationId
+      && payment.estado === 'Aprobado');
+  }
+
   return (
     <div className="account-page">
       <header className="account-topbar">
@@ -401,10 +876,13 @@ function ClientAccount({ session, path, categories, selections, onLogout, naviga
         <nav className="account-nav">
           <a href="/mi-cuenta">Mi cuenta</a>
           <a href="/perfil">Mi perfil</a>
+          <a href="/mis-pedidos">Mis pedidos</a>
+          <a href="/mis-apartados">Mis apartados</a>
+          <a href="/mis-reservaciones">Mis reservaciones</a>
           <a href="/mis-registros">Mis registros</a>
+          <a href="/mis-pagos">Historial simulado</a>
           <a href="/carrito">Mi selección ({selections.cart.reduce((total, item) => total + item.quantity, 0)})</a>
-          <a href="/favoritos">Mis favoritos ({selections.favorites.length})</a>
-          <a href="/apartados">Apartados ({selections.reservations.length})</a>
+          <a href="/favoritos">Mis intereses ({selections.favorites.length})</a>
           <button type="button" className="header-link header-logout" onClick={onLogout}>Cerrar sesión</button>
         </nav>
       </header>
@@ -412,7 +890,7 @@ function ClientAccount({ session, path, categories, selections, onLogout, naviga
         <div className="account-welcome">
           <span className="eyebrow">ÁREA PRIVADA · CUENTA #{session.user.id}</span>
           <h1>Hola, <em>{session.user.nombre.split(' ')[0]}.</em></h1>
-          <p>Desde aquí puedes revisar tu perfil y dar seguimiento a tus registros.</p>
+          <p>Desde aquí puedes revisar tu perfil, tus registros y tus solicitudes de reservación.</p>
         </div>
 
         {error && <p className="form-error account-alert" role="alert">{error}</p>}
@@ -433,8 +911,503 @@ function ClientAccount({ session, path, categories, selections, onLogout, naviga
             <button type="button" className="cancel-record-button" onClick={() => cancelRecord(record.id)}>Cancelar este registro</button>
           </section>
         )}
-        {!loading && !isRecordDetail && (
-          <div className="account-grid">
+        {!loading && isOrdersPath && (
+          <>
+            <section className="account-panel reservation-account-panel">
+              <div className="account-panel-heading">
+                <div><span className="eyebrow">CONVERSIÓN DE SELECCIÓN · PREVIO AL PAGO</span><h2>Confirmar pedido</h2></div>
+                <span className="profile-id">{selections.cart.reduce((sum, item) => sum + item.quantity, 0)} en selección</span>
+              </div>
+              {selections.cart.length === 0 ? (
+                <p className="account-muted">
+                  Tu selección está vacía. Puedes añadir áreas desde el <a href="/#areas">catálogo</a> o revisar <a href="/carrito">mi selección</a>.
+                </p>
+              ) : (
+                <form className="profile-form" onSubmit={submitOrderFromCart}>
+                  <div className="order-preview-list">
+                    {selections.cart.map((item) => {
+                      const category = categoryById.get(item.categoryId);
+                      const importe = item.quantity * ORDER_UNIT_PRICE;
+                      return (
+                        <div className="order-preview-row" key={item.categoryId}>
+                          <div>
+                            <strong>{category?.nombre || `Área #${item.categoryId}`}</strong>
+                            <small>${ORDER_UNIT_PRICE.toFixed(2)} MXN c/u · Importe ${importe.toFixed(2)} MXN</small>
+                          </div>
+                          <div className="selection-quantity">
+                            <div>
+                              <button type="button" onClick={() => onSetCartQuantity(item.categoryId, item.quantity - 1)} disabled={item.quantity <= 1} aria-label="Reducir cantidad">−</button>
+                              <output>{item.quantity}</output>
+                              <button type="button" onClick={() => onSetCartQuantity(item.categoryId, item.quantity + 1)} disabled={item.quantity >= 5} aria-label="Aumentar cantidad">+</button>
+                            </div>
+                            <button type="button" className="temporary-remove" onClick={() => onRemoveFromCart(item.categoryId)}>Quitar</button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <p className="order-total-line">
+                    Total estimado del pedido: <strong>${(selections.cart.reduce((sum, item) => sum + item.quantity * ORDER_UNIT_PRICE, 0)).toFixed(2)} MXN</strong>
+                  </p>
+                  <label htmlFor="order-notes">Observaciones</label>
+                  <textarea
+                    id="order-notes"
+                    rows={3}
+                    maxLength={1000}
+                    placeholder="Agrega indicaciones o comentarios para tu pedido"
+                    value={orderNotes}
+                    onChange={(event) => setOrderNotes(event.target.value)}
+                  />
+                  <button className="auth-submit" type="submit" disabled={creatingOrder}>
+                    {creatingOrder ? 'Generando pedido…' : 'Confirmar y generar pedido'}
+                  </button>
+                </form>
+              )}
+            </section>
+
+            <section className="account-panel reservation-list-panel">
+              <div className="account-panel-heading">
+                <div><span className="eyebrow">CONSULTA PROPIA · API REST</span><h2>Mis pedidos</h2></div>
+                <span className="profile-id">{orders.length} total</span>
+              </div>
+              {orders.length > 0 && (
+                <div className="payment-method-picker">
+                  <label htmlFor="order-payment-method">Método de pago (pasarela simulada)</label>
+                  <select
+                    id="order-payment-method"
+                    value={paymentMethod}
+                    onChange={(event) => setPaymentMethod(event.target.value)}
+                  >
+                    {PAYMENT_METHOD_OPTIONS.map((option) => (
+                      <option value={option.value} key={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {orders.length === 0 ? (
+                <p className="account-muted">Todavía no tienes pedidos registrados.</p>
+              ) : (
+                <div className="reservation-list">
+                  {orders.map((order) => (
+                    <article className="order-item" key={order.id}>
+                      <div className="payment-item-heading">
+                        <div>
+                          <span className="eyebrow">{order.folio} · {order.estado}</span>
+                          <h3>Total: ${Number(order.total).toFixed(2)} MXN</h3>
+                          <p>
+                            Fecha: {order.fecha ? new Date(order.fecha).toLocaleString('es-MX') : ''}
+                            {' · '}Pago: {order.estado_pago || 'Pendiente'}
+                            {order.confirmacion_transaccion ? ` · ${order.confirmacion_transaccion}` : ''}
+                            {order.referencia_bancaria ? ` · Ref: ${order.referencia_bancaria}` : ''}
+                          </p>
+                          {order.observaciones && <p>Observaciones: {order.observaciones}</p>}
+                        </div>
+                        <div className="reservation-actions">
+                          {order.estado === 'Pagado' || order.estado_pago === 'Aprobado' ? (
+                            <span className="payment-approved">Pagado · {order.confirmacion_transaccion || 'Aprobado'}</span>
+                          ) : (
+                            <button
+                              className="auth-submit reservation-pay-button"
+                              type="button"
+                              disabled={order.estado === 'Cancelado' || payingOrderId === order.id}
+                              onClick={() => submitOrderPayment(order)}
+                            >
+                              {payingOrderId === order.id ? 'Procesando pago…' : `Pagar pedido · $${Number(order.total).toFixed(2)} MXN`}
+                            </button>
+                          )}
+                          {order.estado === 'Pendiente' && (
+                            <button className="temporary-remove" type="button" onClick={() => cancelOrder(order.id)}>
+                              Cancelar pedido
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {Array.isArray(order.detalles) && order.detalles.length > 0 && (
+                        <ul className="order-details-list">
+                          {order.detalles.map((detail) => (
+                            <li key={detail.id}>
+                              <span>{detail.categoria?.nombre || `Elemento #${detail.categoria_id}`}</span>
+                              <span>{detail.cantidad} × ${Number(detail.precio).toFixed(2)} = <strong>${Number(detail.importe).toFixed(2)} MXN</strong></span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+        {!loading && isApartadosPath && (
+          <>
+            <section className="account-panel reservation-account-panel">
+              <span className="eyebrow">RESERVA TEMPORAL EN API · PREVIO AL PAGO</span>
+              <h2>Nuevo apartado</h2>
+              <p>Aparta un área de atención indicando cantidad y fecha límite. Podrás confirmarlo o cancelarlo mientras siga vigente.</p>
+              <form className="profile-form reservation-form" onSubmit={submitApartado}>
+                <label htmlFor="apartado-category">Elemento / Área</label>
+                <select
+                  id="apartado-category"
+                  required
+                  value={apartadoForm.categoria_id}
+                  onChange={(event) => setApartadoForm({ ...apartadoForm, categoria_id: event.target.value })}
+                >
+                  <option value="">Selecciona un área</option>
+                  {categories.map((category) => <option value={category.id} key={category.id}>{category.nombre}</option>)}
+                </select>
+
+                <label htmlFor="apartado-quantity">Cantidad</label>
+                <input
+                  id="apartado-quantity"
+                  type="number"
+                  min={1}
+                  max={5}
+                  required
+                  value={apartadoForm.cantidad}
+                  onChange={(event) => setApartadoForm({ ...apartadoForm, cantidad: Number(event.target.value) })}
+                />
+
+                <label htmlFor="apartado-date">Fecha límite</label>
+                <input
+                  id="apartado-date"
+                  type="date"
+                  min={minimumDateString}
+                  required
+                  value={apartadoForm.fecha_limite}
+                  onChange={(event) => setApartadoForm({ ...apartadoForm, fecha_limite: event.target.value })}
+                />
+
+                <label htmlFor="apartado-notes">Observaciones</label>
+                <textarea
+                  id="apartado-notes"
+                  rows={2}
+                  maxLength={1000}
+                  value={apartadoForm.observaciones}
+                  onChange={(event) => setApartadoForm({ ...apartadoForm, observaciones: event.target.value })}
+                />
+
+                <label htmlFor="apartado-confirm">Confirmar al crear</label>
+                <input
+                  id="apartado-confirm"
+                  type="checkbox"
+                  checked={apartadoForm.confirmar}
+                  onChange={(event) => setApartadoForm({ ...apartadoForm, confirmar: event.target.checked })}
+                />
+
+                <button className="auth-submit" type="submit" disabled={creatingApartado}>
+                  {creatingApartado ? 'Guardando…' : 'Registrar apartado'}
+                </button>
+              </form>
+            </section>
+
+            <section className="account-panel reservation-list-panel">
+              <div className="account-panel-heading">
+                <div><span className="eyebrow">ESTADOS: PENDIENTE, CONFIRMADO, CANCELADO, EXPIRADO</span><h2>Mis apartados</h2></div>
+                <span className="profile-id">{apartados.length} total</span>
+              </div>
+              {apartados.length > 0 && (
+                <div className="payment-method-picker">
+                  <label htmlFor="apartado-payment-method">Método de pago (pasarela simulada)</label>
+                  <select
+                    id="apartado-payment-method"
+                    value={paymentMethod}
+                    onChange={(event) => setPaymentMethod(event.target.value)}
+                  >
+                    {PAYMENT_METHOD_OPTIONS.map((option) => (
+                      <option value={option.value} key={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {apartados.length === 0 ? (
+                <p className="account-muted">Todavía no tienes apartados registrados en tu cuenta.</p>
+              ) : (
+                <div className="reservation-list">
+                  {apartados.map((item) => {
+                    const apartadoTotal = item.cantidad * ORDER_UNIT_PRICE;
+                    const isPaid = item.estado_pago === 'Aprobado';
+                    const isClosed = item.estado === 'Cancelado' || item.estado === 'Expirado';
+                    return (
+                      <article className="reservation-item" key={item.id}>
+                        <div>
+                          <span className="eyebrow">APARTADO #{item.id} · {item.estado}</span>
+                          <h3>{item.categoria?.nombre || 'Área de atención'} (×{item.cantidad}) · ${apartadoTotal.toFixed(2)} MXN</h3>
+                          <p>
+                            Fecha límite: {item.fecha_limite ? new Date(`${item.fecha_limite}T00:00:00`).toLocaleDateString('es-MX') : ''}
+                            {' · '}Pago: {item.estado_pago || 'Pendiente'}
+                            {item.confirmacion_transaccion ? ` · ${item.confirmacion_transaccion}` : ''}
+                          </p>
+                          {item.observaciones && <p>{item.observaciones}</p>}
+                        </div>
+                        <div className="reservation-actions">
+                          {isPaid ? (
+                            <span className="payment-approved">Pagado · {item.confirmacion_transaccion || 'Aprobado'}</span>
+                          ) : (
+                            <button
+                              className="auth-submit reservation-pay-button"
+                              type="button"
+                              disabled={isClosed || payingApartadoId === item.id}
+                              onClick={() => submitApartadoPayment(item)}
+                            >
+                              {payingApartadoId === item.id ? 'Procesando…' : `Pagar apartado · $${apartadoTotal.toFixed(2)} MXN`}
+                            </button>
+                          )}
+                          {item.estado === 'Pendiente' && (
+                            <button className="temporary-remove" type="button" onClick={() => confirmApartado(item.id)}>
+                              Confirmar sin pagar
+                            </button>
+                          )}
+                          {(item.estado === 'Pendiente' || item.estado === 'Confirmado') && !isPaid && (
+                            <button className="temporary-remove" type="button" onClick={() => cancelApartado(item.id)}>
+                              Cancelar apartado
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+        {!loading && isReservationPath && (
+          <>
+            <section className="account-panel reservation-panel reservation-account-panel">
+              <span className="eyebrow">SIMULACIÓN EDUCATIVA · SIN COBRO REAL</span>
+              <h2>Solicitar orientación</h2>
+              <p>La solicitud no confirma disponibilidad. El pago de $100 MXN es solo demostrativo: no se conecta a una pasarela real y no se captura información bancaria.</p>
+
+              {selections.reservations.length > 0 && (
+                <div className="reservation-imports">
+                  <span className="eyebrow">PREFERENCIAS TEMPORALES</span>
+                  <p>Puedes recuperar una preferencia guardada en esta pestaña:</p>
+                  {selections.reservations.map((item) => {
+                    const category = categories.find((entry) => entry.id === item.categoryId);
+                    return (
+                      <button
+                        type="button"
+                        className="temporary-preference"
+                        key={item.id}
+                        disabled={!category}
+                        onClick={() => useTemporaryReservation(item)}
+                      >
+                        {category?.nombre || 'Área no disponible'} · {item.date} · {item.time}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <form className="profile-form reservation-form" onSubmit={submitReservation}>
+                <label htmlFor="client-reservation-category">Área de atención</label>
+                <select
+                  id="client-reservation-category"
+                  required
+                  value={reservationForm.categoria_id}
+                  onChange={(event) => {
+                    setReservationForm({ ...reservationForm, categoria_id: event.target.value });
+                  }}
+                >
+                  <option value="">Selecciona un área</option>
+                  {categories.map((category) => <option value={category.id} key={category.id}>{category.nombre}</option>)}
+                </select>
+
+                <label htmlFor="client-reservation-date">Fecha</label>
+                <input
+                  id="client-reservation-date"
+                  type="date"
+                  required
+                  min={minimumDateString}
+                  value={reservationForm.fecha}
+                  onChange={(event) => {
+                    setReservationForm({ ...reservationForm, fecha: event.target.value, hora: '' });
+                  }}
+                />
+
+                <label htmlFor="client-reservation-time">Horario</label>
+                <select
+                  id="client-reservation-time"
+                  required
+                  value={reservationForm.hora}
+                  onChange={(event) => {
+                    setReservationForm({ ...reservationForm, hora: event.target.value });
+                  }}
+                >
+                  <option value="">
+                    {loadingAvailability ? 'Consultando disponibilidad…' : 'Selecciona un horario'}
+                  </option>
+                  {ORIENTATION_TIMES.map((time) => {
+                    const occupied = takenTimes.includes(time);
+                    return (
+                      <option value={time} key={time} disabled={occupied}>
+                        {occupied ? `${time} (Ocupado)` : time}
+                      </option>
+                    );
+                  })}
+                </select>
+
+                <label htmlFor="client-reservation-notes">Comentarios</label>
+                <textarea
+                  id="client-reservation-notes"
+                  maxLength={1000}
+                  rows={3}
+                  value={reservationForm.observaciones}
+                  onChange={(event) => setReservationForm({ ...reservationForm, observaciones: event.target.value })}
+                />
+                <button className="auth-submit" type="submit" disabled={creatingReservation}>
+                  {creatingReservation ? 'Enviando…' : 'Enviar solicitud'}
+                </button>
+              </form>
+            </section>
+
+            <section className="account-panel reservation-list-panel">
+              <div className="account-panel-heading">
+                <div><span className="eyebrow">HISTORIAL DE LA API</span><h2>Mis reservaciones</h2></div>
+                <span className="profile-id">{reservations.length} total</span>
+              </div>
+              {reservations.length > 0 && (
+                <div className="payment-method-picker">
+                  <label htmlFor="simulation-payment-method">Método para la simulación</label>
+                  <select
+                    id="simulation-payment-method"
+                    value={paymentMethod}
+                    onChange={(event) => setPaymentMethod(event.target.value)}
+                  >
+                    {PAYMENT_METHOD_OPTIONS.map((option) => (
+                      <option value={option.value} key={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {reservations.length === 0 ? (
+                <p className="account-muted">Todavía no tienes solicitudes de reservación.</p>
+              ) : (
+                <div className="reservation-list">
+                  {reservations.map((item) => (
+                    <article className="reservation-item" key={item.id}>
+                      <div>
+                        <span className="eyebrow">FOLIO #{item.id} · {item.estado}</span>
+                        <h3>{item.categoria?.nombre || 'Área de atención'}</h3>
+                        <p>
+                          {item.fecha ? new Date(`${item.fecha}T00:00:00`).toLocaleDateString('es-MX') : ''}
+                          {' · '}{item.hora?.slice(0, 5)}
+                        </p>
+                        {item.observaciones && <p>{item.observaciones}</p>}
+                      </div>
+                      <div className="reservation-actions">
+                        {getReservationPayment(item.id) ? (
+                          <span className="payment-approved">Pago simulado aprobado</span>
+                        ) : (
+                          <button
+                            className="auth-submit reservation-pay-button"
+                            type="button"
+                            disabled={item.estado === 'Cancelada' || payingReservationId === item.id}
+                            onClick={() => submitPayment(item.id)}
+                          >
+                            {payingReservationId === item.id ? 'Procesando…' : 'Simular pago · $100 MXN'}
+                          </button>
+                        )}
+                        {item.estado === 'Pendiente' && (
+                          <button className="temporary-remove" type="button" onClick={() => cancelReservation(item.id)}>
+                            Cancelar solicitud
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+        {!loading && isPaymentHistoryPath && (
+          <section className="account-panel reservation-list-panel payment-history-panel">
+            <div className="account-panel-heading">
+              <div><span className="eyebrow">TRANSACCIONES DE TU CUENTA</span><h2>Historial de pagos simulados</h2></div>
+              <span className="profile-id">{payments.length} total</span>
+            </div>
+            <p className="payment-disclaimer">Estos registros son demostrativos: no representan cobros, cargos bancarios ni confirmaciones de cita.</p>
+            {payments.length === 0 ? (
+              <p className="account-muted">Todavía no tienes transacciones simuladas.</p>
+            ) : (
+              <div className="payment-list">
+                {payments.map((payment) => {
+                  const targetTitle = payment.pedido
+                    ? `Pedido ${payment.pedido.folio}`
+                    : payment.apartado
+                      ? `${payment.apartado.categoria?.nombre || 'Apartado'} · Apartado #${payment.apartado_id}`
+                      : `${payment.reservacion?.categoria?.nombre || 'Orientación'} · Reservación #${payment.reservacion_id}`;
+                  return (
+                    <article className="payment-item" key={payment.id}>
+                      <div className="payment-item-heading">
+                        <div>
+                          <span className="eyebrow">{payment.numero_transaccion}</span>
+                          <h3>{targetTitle}</h3>
+                        </div>
+                        <span className={payment.estado === 'Aprobado' ? 'payment-approved' : 'payment-rejected'}>{payment.estado}</span>
+                      </div>
+                      <dl>
+                        <div><dt>Fecha y hora de transacción</dt><dd>{new Date(payment.fecha_transaccion).toLocaleString('es-MX')}</dd></div>
+                        <div><dt>Método</dt><dd>{PAYMENT_METHOD_LABELS[payment.metodo] || payment.metodo}</dd></div>
+                        <div><dt>Pasarela</dt><dd>{payment.pasarela || payment.respuesta_pasarela?.gateway || 'Simulador educativo'}</dd></div>
+                        <div><dt>Monto</dt><dd>${Number(payment.monto).toFixed(2)} MXN</dd></div>
+                        <div><dt>Referencia de pasarela</dt><dd>{payment.referencia_pasarela}</dd></div>
+                      </dl>
+                      <p>{payment.respuesta_pasarela?.message}</p>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+        {!loading && !isRecordDetail && !isOrdersPath && !isApartadosPath && !isReservationPath && !isPaymentHistoryPath && (
+          <>
+            <section className="account-panel account-summary-panel">
+              <div className="account-panel-heading">
+                <div>
+                  <span className="eyebrow">PANEL DEL USUARIO · {session.user.email}</span>
+                  <h2>Resumen de operaciones</h2>
+                </div>
+                <span className="profile-id">{session.user.nombre}</span>
+              </div>
+              <div className="summary-cards-grid">
+                <a className="summary-stat-card" href="/mis-pedidos">
+                  <span className="eyebrow">PEDIDOS</span>
+                  <strong>{orders.length}</strong>
+                  <small>Ver mis pedidos →</small>
+                </a>
+                <a className="summary-stat-card" href="/mis-apartados">
+                  <span className="eyebrow">APARTADOS</span>
+                  <strong>{apartados.length}</strong>
+                  <small>Ver mis apartados →</small>
+                </a>
+                <a className="summary-stat-card" href="/mis-reservaciones">
+                  <span className="eyebrow">RESERVACIONES</span>
+                  <strong>{reservations.length}</strong>
+                  <small>Ver mis reservaciones →</small>
+                </a>
+                <a className="summary-stat-card" href="/mis-registros">
+                  <span className="eyebrow">REGISTROS</span>
+                  <strong>{records.length}</strong>
+                  <small>Ver mis registros →</small>
+                </a>
+                <a className="summary-stat-card" href="/mis-pagos">
+                  <span className="eyebrow">PAGOS SIMULADOS</span>
+                  <strong>{payments.length}</strong>
+                  <small>Ver historial →</small>
+                </a>
+                <a className="summary-stat-card" href="/carrito">
+                  <span className="eyebrow">CARRITO TEMPORAL</span>
+                  <strong>{selections.cart.reduce((sum, item) => sum + item.quantity, 0)}</strong>
+                  <small>Convertir en pedido →</small>
+                </a>
+              </div>
+            </section>
+
+            <div className="account-grid">
             <section className="account-panel">
               <div className="account-panel-heading">
                 <div><span className="eyebrow">DATOS PERSONALES</span><h2>Mi perfil</h2></div>
@@ -493,6 +1466,7 @@ function ClientAccount({ session, path, categories, selections, onLogout, naviga
               </form>
             </section>
           </div>
+          </>
         )}
       </main>
     </div>
@@ -614,9 +1588,16 @@ function TemporarySelectionsView({
                 </div>
                 <aside className="selection-summary">
                   <span className="eyebrow">RESUMEN TEMPORAL</span>
-                  <h2>{selections.cart.reduce((total, item) => total + item.quantity, 0)} personas</h2>
-                  <p>No hay compra ni costo. La cantidad es una nota para planear orientación.</p>
-                  <button className="auth-submit" type="button" onClick={() => navigate('/apartados')}>Preparar apartado <span aria-hidden="true">→</span></button>
+                  <h2>{selections.cart.reduce((total, item) => total + item.quantity, 0)} unidades · ${(selections.cart.reduce((total, item) => total + item.quantity * ORDER_UNIT_PRICE, 0)).toFixed(2)} MXN</h2>
+                  <p>Tarifa de referencia de ${ORDER_UNIT_PRICE.toFixed(2)} MXN por unidad, previo al pago.</p>
+                  <button
+                    className="auth-submit"
+                    type="button"
+                    onClick={() => navigate(session ? '/mis-pedidos' : '/login')}
+                  >
+                    {session ? 'Confirmar pedido' : 'Inicia sesión para pedir'} <span aria-hidden="true">→</span>
+                  </button>
+                  <button className="text-button clear-selection" type="button" onClick={() => navigate('/apartados')}>Preparar apartado temporal</button>
                   <button className="text-button clear-selection" type="button" onClick={onClearCart}>Vaciar selección</button>
                 </aside>
               </div>
@@ -696,6 +1677,20 @@ function TemporarySelectionsView({
                 </select>
                 <button className="auth-submit" type="submit">Guardar apartado temporal</button>
               </form>
+              <button
+                className="text-button reservation-auth-link"
+                type="button"
+                onClick={() => navigate(session ? '/mis-apartados' : '/login')}
+              >
+                {session ? 'Administrar mis apartados en la API →' : 'Inicia sesión para guardar apartados en tu cuenta →'}
+              </button>
+              <button
+                className="text-button reservation-auth-link"
+                type="button"
+                onClick={() => navigate(session ? '/mis-reservaciones' : '/login')}
+              >
+                {session ? 'Convertir una preferencia en reservación →' : 'Inicia sesión para enviar una reservación →'}
+              </button>
             </section>
 
             <section className="temporary-panel reservation-list-panel">
@@ -877,8 +1872,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const isPrivatePath = /^\/(mi-cuenta|perfil|mis-registros)(\/|$)/.test(path);
+    const isPrivatePath = /^\/(mi-cuenta|perfil|mis-registros|mis-pedidos|mis-apartados|mis-reservaciones|mis-pagos)(\/|$)/.test(path);
     if (isPrivatePath && !session) {
+      setAuthNotice(
+        hasExpiredClientToken()
+          ? 'Tu sesión venció o ya no es válida. Inicia sesión nuevamente.'
+          : 'Necesitas una cuenta activa e iniciar sesión para acceder a esta sección.',
+      );
       navigate('/login', true);
     } else if (session && (path === '/login' || path === '/registro')) {
       navigate('/mi-cuenta', true);
@@ -901,7 +1901,7 @@ export default function App() {
     const response = isRegister
       ? await registerClient(credentials)
       : await loginClient(credentials);
-    const newSession = saveClientSession(response.access_token, response.user);
+    const newSession = saveClientSession(response.access_token, response.user, response.expires_at);
     setSession(newSession);
     setAuthNotice('');
     navigate('/mi-cuenta', true);
@@ -956,7 +1956,7 @@ export default function App() {
     );
   }
 
-  if (/^\/(mi-cuenta|perfil|mis-registros)(\/|$)/.test(path)) {
+  if (/^\/(mi-cuenta|perfil|mis-registros|mis-pedidos|mis-apartados|mis-reservaciones|mis-pagos)(\/|$)/.test(path)) {
     if (!session) return null;
     return (
       <ClientAccount
@@ -966,6 +1966,10 @@ export default function App() {
         selections={selections}
         onLogout={handleLogout}
         navigate={navigate}
+        onRemoveTemporaryReservation={removeReservation}
+        onSetCartQuantity={setCartQuantity}
+        onRemoveFromCart={removeFromCart}
+        onClearCart={clearCart}
       />
     );
   }
